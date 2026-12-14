@@ -1,4 +1,4 @@
-export type Me = {email: string; csrf: string; used: number; reserved: number; available: number; provider: string; portraits_enabled: boolean};
+export type Me = {email: string; csrf: string; used: number; reserved: number; available: number; provider: string; portraits_enabled: boolean; memory_search: 'local' | 'keyword' | 'hybrid' | 'disabled'};
 export type Companion = {id: string; name: string; kind: 'human' | 'animal'; profile: string; portrait_count: number; version: number};
 export type CompanionInput = Pick<Companion, 'name' | 'kind' | 'profile'> & {fictional: boolean};
 export type Usage = {id: string; purpose: string; status: string; reserved: number; actual: number};

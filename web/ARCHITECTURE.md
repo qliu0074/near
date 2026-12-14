@@ -25,13 +25,17 @@ Generated profiles, suggested-topic buttons, and sign-in emails use English. Moc
 
 ## Cache and consistency
 
+On narrow screens, the account menu and companion details open separately so that the composer and latest messages fit in the initial view. The mode selector shows whether Standard chat has local keyword search, Elasticsearch keyword or hybrid search, or memory search disabled.
+
+The browser handles ordinary EventSource reconnects. A refused request can leave the source closed. In that case the client opens a new stream using its latest cursor after a delay that grows from 2 to 30 seconds. Going offline or leaving the workspace cancels pending reconnects.
+
 Read responses live only in the current page's JavaScript memory, with a 15-second freshness window and a 100-entry least-recently-used limit. Concurrent reads for the same key share one request. The next read after expiry revalidates. Switching components can reuse fresh data; read failures preserve existing content and expose a retry button.
 
-Completed or failed writes, cross-device events, sync reconnection, and returning to a visible tab invalidate the cache. Mounted views re-read their data, including open archives and usage panels. History refreshes retain the loaded page count; loading older messages does not force the chat to the bottom.
+Completed or failed writes, cross-device events, sync reconnection, and returning to a visible tab invalidate the cache. Mounted views re-read their data, including open archives and usage panels. Loading earlier messages reuses fresh pages by companion, timestamp and message ID. After invalidation, history refreshes rebuild the cursor chain from the newest messages to the loaded page count.
 
 Invalidation cancels pending reads and advances a generation counter. Even a loader that ignores cancellation cannot restore an obsolete response. Sign-out or session revocation clears the cache and unmounts the workspace, removing drafts and private view state. All API fetches use `cache: no-store`; account exports bypass the read cache.
 
-Writes and paid calls are never automatically retried. A manual resend of the same draft and mode retains its pending request ID. A stream without a completion event reports an error. Offline users can edit the draft but cannot send it; reconnecting refreshes reads only. Drafts are not stored in localStorage or IndexedDB and are lost when the page is closed or reloaded.
+Writes and paid calls are never automatically retried. The workspace remembers each companion's draft, mode and pending request ID in memory across conversation switches. A manual resend of an unconfirmed draft in the same mode reuses its request ID. A confirmed rejection clears the ID for the next attempt. A stream without a completion event reports an error. Offline users can edit the draft but cannot send it. Reconnecting refreshes reads only. Deleting a companion removes its draft. Leaving the session, closing the page or reloading clears all drafts.
 
 ## PWA
 
