@@ -1,4 +1,4 @@
-"""Atomic reservations shared by chat, embeddings, profile generation and story choices."""
+"""Atomic reservations shared by chat, embeddings, reranking, profiles and story choices."""
 import hashlib
 import json
 from fastapi import HTTPException
@@ -29,7 +29,7 @@ def settle(db, owner: str, held: int, actual: int):
 
 
 def metered(factory, settings, owner: str, companion: str, purpose: str,
-            key: str, amount: int, invoke):
+            key: str, amount: int, invoke, *, validate=None):
     operation_id = hashlib.sha256(f'{owner}:{companion}:{purpose}:{key}'.encode()).hexdigest()
     with factory.begin() as db:
         db.scalar(select(SiteBudget).where(SiteBudget.id == 1).with_for_update())
@@ -40,6 +40,10 @@ def metered(factory, settings, owner: str, companion: str, purpose: str,
             if existing.status != 'failed':
                 raise HTTPException(409, f'Operation pending, expired or uncertain; reference: {operation_id}')
         reserve(db, settings, owner, amount)
+        # The reservation locks the owner until commit. A failed precondition
+        # rolls back both budgets before any data can reach the provider.
+        if validate is not None:
+            validate(db)
         if existing:
             existing.status, existing.reserved = 'pending', amount
         else:

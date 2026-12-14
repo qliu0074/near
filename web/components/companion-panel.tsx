@@ -12,7 +12,7 @@ export function CompanionPanel({companion, onDeleted}: {companion: Companion; on
   const [archiveOpen, setArchiveOpen] = useState(false);
   const memories = useResource<Memory[]>(`/companions/${companion.id}/memories`);
   const archive = useResource<Message[]>(archiveOpen ? `/companions/${companion.id}/archive` : null);
-  return <section className="portrait card" aria-label="Companion and memory settings">
+  return <section id="companion-details" className="portrait card" aria-label="Companion and memory settings">
     <span className="portrait-symbol">{companion.kind === 'animal' ? '🐾' : '✦'}</span>
     <small>Portrait placeholder · Not AI-generated</small><h2>{companion.name}</h2><p>{companion.profile}</p>
     <button className="secondary" disabled>Portraits unavailable · No charge</button>

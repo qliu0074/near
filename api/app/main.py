@@ -24,7 +24,8 @@ from .providers import Provider, Reply, estimate_input
 from .search import Search
 from . import billing
 from .mailer import deliver
-from .retrieval import query_embedding
+from .retrieval import LocalMemoryIndex, local_memories, query_embedding, rank_memories, validate_memories
+from .context_selection import TokenCounter, select_memories
 from .failures import NotStarted, report
 from .prompts import chat_system_prompt
 
@@ -62,6 +63,8 @@ class MemoryInput(BaseModel):
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings()
     settings.validate()
+    counter = TokenCounter(settings.qwen_tokenizer_path)
+    local_index = LocalMemoryIndex()
     engine = create_engine(settings.database_url,
         connect_args={'check_same_thread': False} if settings.database_url.startswith('sqlite') else {},
         pool_pre_ping=True)
@@ -76,8 +79,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         insert = sqlite_insert if engine.dialect.name == 'sqlite' else pg_insert
         with factory.begin() as db:
             db.execute(insert(SiteBudget).values(id=1, used=0, reserved=0).on_conflict_do_nothing())
-        yield
-        engine.dispose()
+        try:
+            yield
+        finally:
+            local_index.clear()
+            engine.dispose()
 
     app = FastAPI(title='Near Companion API', lifespan=lifespan,
                   docs_url='/docs' if settings.environment == 'development' else None,
@@ -141,6 +147,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not companion or companion.owner != owner:
             raise HTTPException(404, 'Companion not found')
         return companion
+
+    def check_companion_limit(db, owner):
+        if db.scalar(select(func.count()).select_from(Companion).where(Companion.owner == owner)) >= 20:
+            raise HTTPException(409, 'Companion limit reached')
+
+    def check_chat_limit(db, owner):
+        if db.scalar(select(Call.id).where(Call.owner == owner, Call.created > time.time()-60)
+                     .offset(9).limit(1)) is not None:
+            raise HTTPException(429, 'Maximum 10 chat calls per minute')
 
     def emit(db, owner: str, kind: str, entity: str):
         # Serialize per-owner event insertion/commit to prevent cursor gaps across replicas.
@@ -216,10 +231,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with factory() as db:
             user = db.get(User, owner)
             session = db.get(Session, digest(request.cookies['near_session']))
+            if not user or not session or session.expires <= time.time():
+                raise HTTPException(401, 'Please sign in')
             return {'email': user.email, 'csrf': session.csrf, 'used': user.used,
                 'reserved': user.reserved, 'available': max(0, settings.token_limit-user.used-user.reserved),
                 'provider': settings.provider, 'quota_period': 'lifetime', 'portraits_enabled': False,
-                'email_mode': settings.email_mode, 'hybrid_enabled': bool(settings.es_url and settings.embedding_model)}
+                'email_mode': settings.email_mode, 'memory_search': settings.memory_search,
+                'hybrid_enabled': settings.memory_search == 'hybrid'}
 
     @app.post('/v1/auth/logout')
     def logout(request: Request, response: Response, all_devices: bool = False, owner: str = Depends(authenticated)):
@@ -243,11 +261,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not body.name.strip() or not body.profile.strip():
             raise HTTPException(422, 'Name and profile cannot be blank')
         from .lifecycle import generate_profile
+        if settings.provider != 'mock':
+            with factory() as db:
+                check_companion_limit(db, owner)
         profile = generate_profile(factory, settings, app.state.provider, owner, body.name, body.kind, body.profile)
         with factory.begin() as db:
             user = db.scalar(select(User).where(User.id == owner).with_for_update())
-            if db.scalar(select(func.count()).select_from(Companion).where(Companion.owner == user.id)) >= 20:
-                raise HTTPException(409, 'Development companion limit reached')
+            if not user:
+                raise HTTPException(401, 'Please sign in')
+            check_companion_limit(db, owner)
             companion = Companion(owner=owner, name=body.name.strip(), kind=body.kind, profile=profile)
             db.add(companion)
             db.flush()
@@ -266,6 +288,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     and_(Message.created == before, Message.id < before_id)))
             rows = list(db.scalars(statement.order_by(Message.created.desc(), Message.id.desc()).limit(50)))
             return [{'id': m.id, 'role': m.role, 'content': m.content, 'created': m.created} for m in reversed(rows)]
+
+    def retrieve_memories(owner, cid, body, history):
+        if body.mode == 'fast' or settings.memory_search == 'disabled':
+            return [], False
+        allowed = (Memory.owner == owner, Memory.companion == cid, Memory.deleted.is_(False))
+        with factory() as db:
+            if settings.memory_search == 'local':
+                return local_memories(db, owner, cid, body.content, settings.fusion_candidates,
+                    recent_ids=[message.id for message in history], index=local_index), False
+            if db.scalar(select(Memory.id).where(*allowed).limit(1)) is None:
+                return [], False
+            # Avoid charging for retrieval on a chat already over the limit.
+            # Admission repeats this check under the owner lock.
+            check_chat_limit(db, owner)
+        # Do not hold a transaction or borrow a second connection during remote I/O.
+        vector = query_embedding(factory, settings, app.state.provider, owner, cid, body.content, body.request_id)
+        try:
+            ids = Search(settings).retrieve(owner, cid, body.content, vector)
+        except Exception as error:
+            report('memory_unavailable', body.request_id, error)
+            return [], True
+        if not ids:
+            return [], False
+        with factory() as db:
+            rows = {row.id: row for row in db.scalars(select(Memory).where(*allowed, Memory.id.in_(ids)))}
+        candidates = [rows[key] for key in ids if key in rows]
+        ranked = rank_memories(factory, settings, app.state.provider, owner, cid, body.content, body.request_id,
+            candidates, limit=False, validate=lambda db: validate_memories(db, owner, cid, candidates))
+        return ranked, False
 
     @app.post('/v1/companions/{cid}/messages')
     def chat(cid: str, body: ChatInput, stream: bool = False, owner: str = Depends(authenticated)):
@@ -289,29 +340,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             history = list(db.scalars(select(Message).where(Message.companion == cid, Message.owner == owner,
                 Message.expires > time.time(), Message.archived.is_(False))
                 .order_by(Message.created.desc(), Message.id.desc()).limit(4 if body.mode == 'fast' else 12)))
-            memory_rows = []
-            memory_unavailable = False
-            if settings.es_url and body.mode != 'fast':
-                try:
-                    vector = query_embedding(factory, settings, app.state.provider, owner, cid, body.content, body.request_id)
-                    ids = Search(settings).retrieve(owner, cid, body.content, vector)
-                    memory_rows = list(db.scalars(select(Memory).where(Memory.id.in_(ids),
-                        Memory.owner == owner, Memory.companion == cid, Memory.deleted.is_(False))))
-                    memory_rows.sort(key=lambda memory: ids.index(memory.id))
-                except HTTPException:
-                    raise
-                except Exception as error:
-                    memory_unavailable = True
-                    report('memory_unavailable', body.request_id, error)
-                    # ES entirely unavailable: no memory, NOT fictitious BM25 fallback.
-                    memory_rows = []
-            prompt = [{'role': 'system', 'content': chat_system_prompt(
-                companion.name, companion.profile, [m.content[:400] for m in memory_rows[:5]])}]
-            prompt.extend({'role': m.role, 'content': m.content[:600]} for m in reversed(history))
-            prompt.append({'role': 'user', 'content': body.content})
-        reservation = estimate_input(prompt) + settings.max_output
-        if reservation > 24000:
-            raise HTTPException(413, 'Context budget exceeded')
+
+        def build_prompt(rows):
+            messages = [{'role': 'system', 'content': chat_system_prompt(
+                companion.name, companion.profile, [m.content[:400] for m in rows])}]
+            messages.extend({'role': m.role, 'content': m.content[:600]} for m in reversed(history))
+            messages.append({'role': 'user', 'content': body.content})
+            return messages
+
+        # Keep the latest input intact even when long Unicode turns fill the window.
+        while True:
+            prompt = build_prompt([])
+            base_tokens = counter.messages(prompt)
+            reservation = estimate_input(prompt) + settings.max_output
+            if max(base_tokens + settings.max_output, reservation) <= 24000:
+                break
+            if not history:
+                raise HTTPException(413, 'Context budget exceeded')
+            oldest = history.pop()
+            if oldest.role == 'user' and history and history[-1].role == 'assistant':
+                history.pop()
+
+        memory_rows, memory_unavailable = retrieve_memories(owner, cid, body, history)
+        memory_rows = select_memories(memory_rows, settings, counter, prompt)
+        # Token counts can change at JSON boundaries. Check the complete prompt
+        # before accepting a set of memories, falling back to the base prompt.
+        while memory_rows:
+            candidate = build_prompt(memory_rows)
+            tokens = counter.messages(candidate)
+            held = estimate_input(candidate) + settings.max_output
+            if max(tokens + settings.max_output, held) <= 24000 and tokens - base_tokens <= settings.memory_token_budget:
+                prompt, reservation = candidate, held
+                break
+            memory_rows.pop()
         try:
             with factory.begin() as db:
                 # Atomic update serializes admission across devices and API replicas.
@@ -319,17 +380,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 current = companion_for(db, owner, cid)
                 if current.version != companion.version:
                     raise HTTPException(409, 'Profile changed while preparing reply; please retry')
-                for previous in history:
-                    fresh = db.get(Message, previous.id)
-                    if not fresh or fresh.archived or fresh.expires <= time.time():
+                if history:
+                    valid = db.scalar(select(func.count()).select_from(Message).where(
+                        Message.owner == owner, Message.companion == cid, Message.id.in_([m.id for m in history]),
+                        Message.archived.is_(False), Message.expires > time.time()))
+                    if valid != len(history):
                         raise HTTPException(409, 'Conversation changed while preparing reply; please retry')
-                for previous in memory_rows:
-                    fresh = db.get(Memory, previous.id)
-                    if not fresh or fresh.deleted or fresh.version != previous.version:
-                        raise HTTPException(409, 'Memory changed while preparing reply; please retry')
-                if db.scalar(select(func.count()).select_from(Call).where(Call.owner == owner,
-                    Call.created > time.time()-60)) >= 10:
-                    raise HTTPException(429, 'Maximum 10 chat calls per minute')
+                validate_memories(db, owner, cid, memory_rows)
+                check_chat_limit(db, owner)
                 call = Call(owner=owner, companion=cid, key=body.request_id, fingerprint=fingerprint, reserved=reservation)
                 db.add(call)
                 db.flush()
@@ -347,8 +405,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     raise ValueError('Request already reconciled or closed')
                 billing.settle(db, owner, reservation, reply.tokens)
                 db.execute(update(Call).where(Call.id == call_id).values(status='complete', actual=reply.tokens, reply=reply.text))
+                # On coarse clocks UUID ordering can otherwise put the reply first.
+                previous = db.scalar(select(func.max(Message.created)).where(
+                    Message.owner == owner, Message.companion == cid))
+                created = max(time.time(), (previous or 0) + 0.000001)
                 for role, content in [('user', body.content), ('assistant', reply.text)]:
-                    message = Message(owner=owner, companion=cid, role=role, content=content)
+                    message = Message(owner=owner, companion=cid, role=role, content=content, created=created)
+                    created += 0.000001
                     db.add(message)
                     db.flush()
                     emit(db, owner, 'message.created', message.id)
@@ -420,8 +483,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(404, 'Source not found')
             memory = db.scalar(select(Memory).where(Memory.owner == owner, Memory.source == message.id))
             if memory:
-                if memory.deleted:
-                    memory.deleted, memory.content, memory.version = False, message.content, memory.version + 1
+                if not memory.deleted:
+                    return {'id': memory.id}
+                memory.deleted, memory.content, memory.version = False, message.content, memory.version + 1
             else:
                 memory = Memory(owner=owner, companion=cid, source=message.id, content=message.content)
                 db.add(memory)

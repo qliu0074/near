@@ -2,6 +2,7 @@ require('./load-typescript.cjs');
 const {test, afterEach} = require('node:test');
 const assert = require('node:assert/strict');
 const {request, streamChat, ApiError} = require('../lib/api.ts');
+const {readHistory} = require('../lib/history.ts');
 const {queryCache} = require('../lib/query-cache.ts');
 const originalFetch = global.fetch;
 afterEach(() => {global.fetch = originalFetch; queryCache.invalidate();});
@@ -22,6 +23,28 @@ test('reads bypass persistent HTTP caches; failed writes invalidate without repl
 test('HTTP errors preserve status and server details', async () => {
   global.fetch = async () => Response.json({detail:'quota exceeded'},{status:429});
   await assert.rejects(request('/paid','csrf',{}),error => error instanceof ApiError && error.status === 429 && error.message === 'quota exceeded');
+});
+
+test('older history reuses fresh pages and invalidation rebuilds the full cursor chain', async () => {
+  const rows = Array.from({length: 101}, (_, i) => ({id: String(i).padStart(3, '0'), created: 42}));
+  const cursors = [];
+  global.fetch = async path => {
+    const {searchParams} = new URL(path, 'https://near.test');
+    const id = searchParams.get('before_id');
+    cursors.push(id);
+    if (id) assert.equal(searchParams.get('before'), '42');
+    return Response.json(rows.filter(row => !id || row.id < id).slice(-50));
+  };
+  assert.equal((await readHistory('fox', 1)).hasOlder, true);
+  assert.deepEqual((await readHistory('fox', 2)).messages, rows.slice(-100));
+  assert.deepEqual(await readHistory('fox', 3), {messages: rows, hasOlder: false});
+  assert.deepEqual(cursors, [null, '051', '001']);
+
+  // A deletion on another device shifts both pointers, even at equal timestamps.
+  rows.pop();
+  queryCache.invalidate();
+  assert.deepEqual(await readHistory('fox', 3), {messages: rows, hasOlder: false});
+  assert.deepEqual(cursors.slice(3), [null, '050', '000']);
 });
 
 function streamed(text) {

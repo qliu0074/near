@@ -4,7 +4,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parents[2] / '.env', override=False)
+# The local launcher supplies the full backend environment. Isolated checks
+# must not fill in missing values from a developer's private settings.
+if os.getenv('NEAR_SKIP_DOTENV') != '1':
+    load_dotenv(Path(__file__).resolve().parents[2] / '.env', override=False)
 
 
 @dataclass(frozen=True)
@@ -18,6 +21,20 @@ class Settings:
     chat_model: str = os.getenv('QWEN_CHAT_MODEL', 'qwen-plus')
     embedding_model: str = os.getenv('QWEN_EMBEDDING_MODEL', 'text-embedding-v4')
     embedding_dims: int = int(os.getenv('EMBEDDING_DIMS', '1024'))
+    bm25_candidates: int = int(os.getenv('BM25_CANDIDATES', '20'))
+    knn_candidates: int = int(os.getenv('KNN_CANDIDATES', '20'))
+    knn_num_candidates: int = int(os.getenv('KNN_NUM_CANDIDATES', '100'))
+    fusion_candidates: int = int(os.getenv('FUSION_CANDIDATES', '40'))
+    memory_limit: int = int(os.getenv('MEMORY_LIMIT', '5'))
+    context_selection: str = os.getenv('CONTEXT_SELECTION', 'dp')
+    memory_token_budget: int = int(os.getenv('MEMORY_TOKEN_BUDGET', '2048'))
+    qwen_tokenizer_path: str = os.getenv('QWEN_TOKENIZER_PATH', '')
+    rerank_enabled: bool = os.getenv('RERANK_ENABLED', 'false').lower() == 'true'
+    rerank_url: str = os.getenv('RERANK_URL', '')
+    rerank_key: str = field(default=os.getenv('RERANK_API_KEY', ''), repr=False)
+    rerank_model: str = os.getenv('RERANK_MODEL', 'gte-rerank-v2')
+    rerank_candidates: int = int(os.getenv('RERANK_CANDIDATES', '20'))
+    rerank_timeout: float = float(os.getenv('RERANK_TIMEOUT_SECONDS', '10'))
     es_url: str = os.getenv('ELASTICSEARCH_URL', '')
     es_key: str = field(default=os.getenv('ELASTICSEARCH_API_KEY', ''), repr=False)
     es_user: str = os.getenv('ELASTICSEARCH_USER', '')
@@ -40,8 +57,35 @@ class Settings:
     auto_schema: bool = os.getenv('AUTO_SCHEMA', 'true') == 'true'
     portrait_api_key: str = field(default='', repr=False)
 
+    @property
+    def memory_search(self) -> str:
+        if not self.memory_token_budget:
+            return 'disabled'
+        if self.es_url:
+            return 'hybrid' if self.provider == 'qwen' and self.embedding_model else 'keyword'
+        if self.environment == 'development' and self.database_url.startswith('sqlite'):
+            return 'local'
+        return 'disabled'
+
     def validate(self) -> None:
         import math
+        if self.context_selection not in {'dp', 'greedy'} or not 0 <= self.memory_token_budget <= 8192:
+            raise RuntimeError('CONTEXT_SELECTION must be dp or greedy; MEMORY_TOKEN_BUDGET must be 0..8192')
+        if any(not 1 <= value <= 500 for value in (
+            self.bm25_candidates, self.knn_candidates, self.fusion_candidates, self.rerank_candidates
+        )) or not self.knn_candidates <= self.knn_num_candidates <= 10000:
+            raise RuntimeError('Invalid retrieval candidate limits')
+        if not 1 <= self.memory_limit <= 10 or self.memory_limit > self.fusion_candidates:
+            raise RuntimeError('MEMORY_LIMIT must be between 1 and 10 and within FUSION_CANDIDATES')
+        if self.rerank_candidates > self.fusion_candidates or not math.isfinite(self.rerank_timeout) or self.rerank_timeout <= 0:
+            raise RuntimeError('Invalid rerank candidate limit or timeout')
+        if self.rerank_enabled:
+            endpoint = urlsplit(self.rerank_url)
+            if (endpoint.scheme != 'https' or not endpoint.hostname or endpoint.username or endpoint.password
+                    or endpoint.query or endpoint.fragment or '{' in self.rerank_url or '}' in self.rerank_url
+                    or not endpoint.path.endswith('/api/v1/services/rerank/text-rerank/text-rerank')
+                    or not self.rerank_model.strip() or not (self.rerank_key or self.qwen_key)):
+                raise RuntimeError('Rerank requires a full HTTPS DashScope endpoint, model and server-side key')
         if self.max_concurrent_requests < 1 or any(
             not math.isfinite(value) or value <= 0
             for value in (self.stream_timeout, self.provider_timeout)

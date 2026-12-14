@@ -30,13 +30,19 @@ const {chromium} = require(process.env.CODEX_PRIMARY_RUNTIME_NODE_MODULES
     await target.getByRole('button', {name:'Sign in / Sign up →', exact:true}).click();
     await target.getByRole('button', {name:'Sign out', exact:true}).waitFor();
   }
+  // A refused sync stream may cause EventSource to close permanently.
+  await page.route('**/v1/sync/stream*', route => route.fulfill({status:503, body:'Busy'}), {times:1});
   await signIn(page);
+  await page.getByText('Live sync connected', {exact:false}).waitFor({timeout:10000});
   await page.getByLabel('Name', {exact:true}).fill('Sprout');
   await page.getByLabel('Type', {exact:true}).selectOption('animal');
   await page.getByLabel('Background, personality, and appearance').fill('A fictional fox who lives in a forest bookshop and enjoys rainy days and quiet company.');
   await page.getByRole('checkbox').check();
   await page.getByRole('button', {name:'Let the story begin →'}).click();
   await page.getByPlaceholder('Share a little about your day…').waitFor();
+  const me = await (await page.request.get('http://localhost:3000/v1/me')).json();
+  const modes = {local:'Local keyword search', keyword:'Keyword search', hybrid:'Hybrid memory search', disabled:'Memory search off'};
+  assert.equal(await page.locator('#chat-mode option:checked').innerText(), 'Standard · ' + modes[me.memory_search]);
   const multilingual = '我今天完成了自己的第一个项目 · Hola, ¿cómo estás? · こんにちは · مرحبًا 👋';
   await page.getByPlaceholder('Share a little about your day…').fill(multilingual);
   await page.getByRole('button', {name:'Send ↑'}).click();
@@ -62,7 +68,65 @@ const {chromium} = require(process.env.CODEX_PRIMARY_RUNTIME_NODE_MODULES
   await page.getByRole('button', {name:'Send ↑'}).click();
   await phone.getByText('这是第二台设备应该看到的消息', {exact:true}).waitFor({timeout:10000});
   assert(await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  const composerVisible = () => phone.locator('#message').evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    return rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight;
+  });
+  assert(await composerVisible(), 'The mobile composer should be visible without scrolling');
+  await phone.getByRole('button', {name:'Account', exact:true}).click();
+  await phone.getByRole('button', {name:'Export my data'}).waitFor();
+  await phone.getByRole('button', {name:'Close account menu'}).click();
+  await phone.getByRole('button', {name:'Profile & memories'}).click();
+  await phone.getByRole('button', {name:'Memories · 1', exact:true}).click();
+  await phone.getByRole('button', {name:'Delete memory'}).waitFor();
+  await phone.getByRole('button', {name:'Back to chat'}).click();
+  assert(await composerVisible());
   await phone.screenshot({path:path.join(__dirname, '../test-results/mobile.png'),fullPage:true});
+  await phone.setViewportSize({width:360, height:740});
+  assert(await composerVisible());
+  assert(await phone.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
+  await phone.setViewportSize({width:390, height:844});
+  // Lose only the completion frame of a saved reply. A manual retry after a
+  // companion switch must still use the same key and receive the cached reply.
+  const attempts = [];
+  const sendRoute = '**/v1/companions/*/messages?stream=true';
+  await page.route(sendRoute, async route => {
+    attempts.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    if (attempts.length === 1) {
+      const body = (await response.text()).split('\n\n').filter(frame => !frame.includes('"done"')).join('\n\n');
+      return route.fulfill({contentType:'text/event-stream', body});
+    }
+    return route.fulfill({response});
+  });
+  const composer = page.locator('#message');
+  const retryText = 'Keep this draft with Sprout';
+  const savedMessage = page.locator('.message.user p').filter({hasText:retryText});
+  await page.locator('#chat-mode').selectOption('fast');
+  await composer.fill(retryText);
+  await page.getByRole('button', {name:'Send ↑'}).click();
+  await page.getByText('The reply has not been confirmed as saved.', {exact:false}).waitFor();
+  await savedMessage.waitFor();
+  await page.getByRole('button', {name:'Create companion'}).click();
+  await page.getByLabel('Name', {exact:true}).fill('Fern');
+  await page.getByLabel('Background, personality, and appearance').fill('A fictional gardener who grows rare orchids.');
+  await page.getByRole('checkbox').check();
+  await page.getByRole('button', {name:'Let the story begin →'}).click();
+  await page.getByRole('heading', {name:'Fern', exact:true}).first().waitFor();
+  assert.equal(await composer.inputValue(), '');
+  assert.equal(await page.locator('#chat-mode').inputValue(), 'normal');
+  await composer.fill('Private draft for Fern');
+  await page.getByRole('button', {name:'Sprout Animal companion'}).click();
+  assert.equal(await composer.inputValue(), retryText);
+  assert.equal(await page.locator('#chat-mode').inputValue(), 'fast');
+  assert.equal(attempts.length, 1);
+  await page.getByRole('button', {name:'Send ↑'}).click();
+  await page.waitForFunction(() => document.querySelector('#message')?.value === '');
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[0], attempts[1]);
+  await savedMessage.waitFor();
+  assert.equal(await savedMessage.count(), 1);
+  await page.unroute(sendRoute);
   let failHistory = true;
   const historyFailure = async route => {
     if (route.request().method() === 'GET' && failHistory) return route.fulfill({status:503,json:{detail:'Test read failure'}});
@@ -110,6 +174,6 @@ const {chromium} = require(process.env.CODEX_PRIMARY_RUNTIME_NODE_MODULES
   await phone.reload();
   await phone.getByRole('button', {name:'Sign in / Sign up →',exact:true}).waitFor();
   assert.deepEqual(errors, []);
-  console.log('PASS: email login, creation, streamed chat, confirmed memory, disabled portrait API, two-context sync, mobile width, history pagination and sync, revoke all sessions, no browser errors');
+  console.log('PASS: login, sync reconnect, memory mode, chat and replay, drafts, two-device sync, mobile controls and composer, pagination, session revocation, no browser errors');
   } finally {await browser.close();}
 })().catch(error => {console.error(error); process.exit(1);});

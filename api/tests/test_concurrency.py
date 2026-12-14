@@ -72,6 +72,39 @@ def test_disconnect_during_send_closes_producer():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('limit,streams', [(1, 0), (4, 3), (32, 24)])
+def test_sync_streams_leave_capacity_for_regular_requests(limit, streams):
+    async def scenario():
+        path = '/v1/sync/stream'
+        release = asyncio.Event()
+
+        async def endpoint(scope, receive, send):
+            if scope['path'] == path:
+                await release.wait()
+            await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+            await send({'type': 'http.response.body', 'body': b'ok'})
+
+        app = ConcurrencyLimit(endpoint, limit)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            active = [asyncio.create_task(client.get(path)) for _ in range(streams)]
+            await asyncio.sleep(0)
+            assert app.sync_active == streams
+            refused = await asyncio.wait_for(client.get(path), 1)
+            assert refused.status_code == 503 and refused.headers['Retry-After'] == '1'
+            assert (await client.get('/v1/ready')).status_code == 200
+            if active:
+                cancelled = active.pop()
+                cancelled.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+                assert app.sync_active == app.active == streams - 1
+                release.set()
+                await asyncio.gather(*active)
+                assert (await client.get(path)).status_code == 200
+            assert app.sync_active == app.active == 0
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('cancel', [False, True])
 def test_stream_deadline_and_cancellation_preserve_budget(client, cancel):
     login(client)

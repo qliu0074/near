@@ -1,4 +1,8 @@
-"""Keep test collection and default Settings independent of private provider configuration."""
+"""Load Settings defaults without reading private files or inheriting deployment settings."""
 import os
+from unittest.mock import patch
 
-os.environ.update(AI_PROVIDER='mock', EMAIL_MODE='development', APP_ENV='development', AUTO_SCHEMA='true')
+# Dataclass defaults are evaluated when app.config is first imported. Restore
+# the caller's environment immediately so pytest and other tools keep theirs.
+with patch.dict(os.environ, {'NEAR_SKIP_DOTENV': '1', 'DATABASE_URL': 'sqlite:///:memory:'}, clear=True):
+    import app.config

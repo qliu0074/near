@@ -6,7 +6,7 @@ An independent full-stack AI companion application with explicit memory, hybrid 
 
 ### Windows / Local development without Docker
 
-Requires Python 3.10+ and Node.js 20.9+ (Node 22 recommended). Run from the project root:
+Requires Python 3.10+ with SQLite 3.35+ and Node.js 20.9+ (Node 22 recommended). Run from the project root:
 
 ```powershell
 py -3 -m venv .venv
@@ -21,7 +21,9 @@ If `py` cannot find Python, use the full path to your installed `python.exe` for
 Open http://localhost:3000. Sign-in codes appear on the login page; demo chat needs no API key.
 The launcher migrates `.local/near.db` and starts the API, cleanup worker, and built frontend. Press Ctrl+C to stop them together.
 Omit `--build` on subsequent runs unless you have changed the frontend. Normal startup reads the AI provider from `.env`; `--provider mock` explicitly selects demo mode. Smoke/browser tests always use mock. The launcher does not overwrite `.env`.
-It does not start Elasticsearch or provide real vector retrieval. Use Compose below for PostgreSQL, SMTP, and retrieval services.
+Standard chat searches saved memories locally by keyword. Use Compose below for PostgreSQL, SMTP and Elasticsearch vector retrieval.
+
+Run `scripts/run-local.py --check-config` with the virtual environment's Python to check API configuration and the optional tokenizer before any migration or provider call. The launcher also runs this check automatically. Smoke and browser checks ignore the project's private `.env` and use a temporary database.
 
 ```powershell
 # Run HTTP checks in a temporary database, then stop services and clean up.
@@ -29,10 +31,25 @@ It does not start Elasticsearch or provide real vector retrieval. Use Compose be
 # Run desktop, mobile-layout, cross-device, and PWA checks using installed Edge.
 $env:NEAR_BROWSER_CHANNEL = 'msedge'
 .\.venv\Scripts\python.exe scripts/run-local.py --browser
+# Time eight mock turns from click to visible text and history confirmation.
+.\.venv\Scripts\python.exe scripts/run-local.py --latency
 ```
 
 Without Edge, run `npx playwright install chromium` in `web` and leave `NEAR_BROWSER_CHANNEL` unset.
 On Linux/macOS use the same launcher with `.venv/bin/python`.
+
+### Local streaming load check
+
+Run the following against a built frontend. The launcher starts a single API process, a cleanup worker and the local web proxy. It ignores private settings and uses mock replies with a fresh SQLite database. Add `--build` after frontend changes.
+
+```powershell
+.\.venv\Scripts\python.exe scripts/run-local.py --load-test
+.\.venv\Scripts\python.exe scripts/run-local.py --load-test --load-levels 1,4,8,16,32 --load-rounds 5
+```
+
+The default is three rounds at each of the five levels above. Each round sends one simultaneous request per test account and waits for all streams to end. Each level gets a new group of users. The launcher raises the temporary mock site budget to 20 million tokens to keep this measurement within the quota. Choose 1–64 requests per round, 1–10 rounds per level and at most 1,500 requests overall.
+
+Each JSON report includes HTTP statuses, errors, successful replies per second, and median and nearest-rank p95 milliseconds to first non-whitespace text and stream end. Only complete, non-replayed replies matching all streamed text count as successes. Any failure produces a nonzero exit after all levels. To exercise overload and recovery, use `--load-test --load-levels 48,4` and expect some 503 responses at 48. No background sync streams are held open. Production capacity depends on the database, proxy, sync connections and provider latency.
 
 ### Real chat with Alibaba Cloud Model Studio (Singapore)
 
@@ -53,6 +70,8 @@ Replace `{WorkspaceId}` with your actual workspace ID and fill in `QWEN_API_KEY`
 ```
 
 Stop an already running local server with Ctrl+C first. Configuration checks do not call the model or validate the key remotely. Real chat, profile generation, and topic suggestions use your model quota. Local sign-in still uses visible development codes, and local mode does not run Elasticsearch.
+
+For an **opt-in paid check**, run `.\.venv\Scripts\python.exe scripts/run-local.py --live-qwen`. This uses the configured Qwen endpoint for one fictional profile and six sequential Standard chat turns on a temporary account and database. It prints synthetic replies for human review, verifies the saved conversation and usage, and measures first text and stream completion through the built proxy. Run it separately from mock checks. Repeating this command incurs new usage.
 
 ### Docker Compose
 
@@ -80,7 +99,7 @@ npm ci
 npm run dev
 ```
 
-The standalone fallback uses SQLite for development. PostgreSQL is the deployment database; SQLite tests do not prove PostgreSQL concurrency behavior.
+The standalone fallback uses SQLite for development. PostgreSQL is the deployment database. Verify concurrency on PostgreSQL before rollout.
 
 ## Architecture
 
@@ -93,7 +112,7 @@ The frontend uses feature components and hooks, deduplicated reads, a 15-second 
  | Web | Next.js, React, strict TypeScript; same-origin API proxy, streamed chat and EventSource sync |
  | API | FastAPI, Pydantic, SQLAlchemy; authentication, ownership, lifecycle, admission and accounting |
  | Business data | PostgreSQL; users, hashed sessions, companions, messages, memories, budgets and durable events |
- | Retrieval | Elasticsearch dense_vector + cosine kNN, CJK BM25, application-side RRF |
+ | Retrieval | Local SQLite keyword matching or Elasticsearch dense_vector + cosine kNN, CJK BM25, application-side RRF |
  | Background work | Celery + Redis; leased database outbox, vector ingestion, retention |
  | Models | Qwen-compatible chat and embedding endpoints; profile review/generation and optional topics |
  | Delivery | Alembic migrations, Dockerfiles, Compose, pytest, TypeScript checks and HTTP smoke tests |
@@ -113,18 +132,50 @@ The guide adds input tokens and is included in the existing reservation estimate
 - Human/animal companions, fictional identity declaration, Qwen-reviewed original backgrounds, editable versioned profiles, optional three-topic suggestions.
 - Streaming replies, paged history, explicit memory consent/deletion, private archive/restore, account export/deletion and companion deletion.
 - Real-time device notifications with persisted cursors, reconnect and session revocation. Finalized messages synchronize; intermediate generated tokens are shown only on the initiating device.
-- Normal mode retrieves memory and retains up to 12 recent messages; fast mode skips retrieval and retains up to 4 messages.
+- Standard mode searches saved memories and includes up to 12 recent messages. Fast mode skips retrieval and includes up to 4 messages. Long conversations drop the oldest turns from the prompt first, preserving the new message and stored history.
 
 Portrait generation remains intentionally unconfigured: the button is disabled, the endpoint returns 503 and no quota is consumed. The schema reserves an initial-plus-three-revisions limit, but actual image generation, storage and quota settlement are not enabled.
 
 ## Retrieval and privacy
 
+The mode selector reflects the configured search method, also reported as `memory_search` by `/v1/me`. Set `MEMORY_TOKEN_BUDGET=0` to disable recall in chat. Fast mode always skips memory search.
+
+### Local SQLite
+
+In development with SQLite and no Elasticsearch, Standard mode ranks explicitly saved excerpts from the active user and companion by distinct matching words and adjacent character pairs for Chinese, Japanese and Korean. It checks the first 400 characters of each excerpt, skips deleted records and sources already in recent history, and keeps up to `FUSION_CANDIDATES` for context selection.
+
+The first lookup builds an in-memory inverted index. Each later search reads eligible IDs and versions from SQLite, discards obsolete entries, and tokenizes new or changed excerpts. It counts matches through the index, then reads the top results with ownership, deletion and version checks. The metadata pass still scales with the number of eligible memories. The cache holds IDs, versions and keyed term digests. It keeps up to four user/companion pairs per API process and clears on shutdown. Each pair can hold 120,000 term-to-memory links. Uncached excerpts still participate in scoring. Above 10,000 eligible memories, search falls back to the original batched scan.
+
+Local search makes no embedding or rerank calls. With Qwen enabled, matched excerpts enter the normal chat prompt and count toward chat usage. Mock mode still returns a fixed demo response.
+
+### Elasticsearch
+
 1. Explicitly saved source messages become memory records; a transaction writes both the record and an outbox event.
 2. A worker creates a metered embedding and indexes its vector, text, owner, companion, model and version in Elasticsearch.
 3. Normal chat embeds the current query, retrieves BM25 and cosine-kNN candidates with matching ownership/deletion filters, then fuses rankings using RRF.
-4. The API rechecks candidate ownership and deletion in PostgreSQL and places at most five short memory excerpts into the Qwen prompt.
+4. The API rechecks candidate ownership and deletion in PostgreSQL, deduplicates excerpts, optionally reranks, and places up to `MEMORY_LIMIT` short memory excerpts (default five) into the Qwen prompt.
+
+With no active memories for the current companion, chat skips the search and query embedding. Set `QWEN_EMBEDDING_MODEL=` explicitly to run keyword-only Elasticsearch indexing and search. Omitting the variable selects the default embedding model. Optional reranking is configured independently.
 
 Vector search runs only in Elasticsearch. PostgreSQL temporarily caches operation results, including embedding arrays, for paid-call idempotency; it does not perform vector search and needs no vector extension.
+
+Hybrid retrieval has independent `BM25_CANDIDATES` (20), `KNN_CANDIDATES` (20), and `KNN_NUM_CANDIDATES` (100) limits. RRF keeps up to `FUSION_CANDIDATES` (40) unique IDs. The API rechecks ownership and deletion in the database, removes empty and duplicate memory excerpts (Unicode/whitespace normalized, case insensitive), and selects `MEMORY_LIMIT` (5, maximum 10) memories. Either search branch can fail independently; the surviving branch supplies candidates. If both fail, chat continues without memory with the existing streamed warning.
+
+### Context selection
+
+Both search paths use the same token budget. `CONTEXT_SELECTION=dp` (default) solves the 0/1 knapsack problem with token and item-count constraints. Utility is the reciprocal of retrieval or rerank position (`1 / rank`). The optional `greedy` strategy selects by utility per token. Both preserve rank order in the prompt.
+
+The exact selector stops as soon as the highest-ranked set fits. Otherwise, it skips a candidate if at least `MEMORY_LIMIT` higher ranks cost no more. For each item-count limit, sparse dynamic programming stores only the capacities where the preferred selection changes. Equal scores favor earlier ranks. This keeps the exact additive objective while avoiding a dense table for every token budget.
+
+`MEMORY_TOKEN_BUDGET=2048` bounds added memory context (0 disables recall, maximum 8192). The system instructions, profile, current message, recent history and maximum output are budgeted first. A final check of the serialized prompt can trim the lowest-ranked selected memories to meet both the memory budget and the 24,000-unit full-context cap.
+
+Without `QWEN_TOKENIZER_PATH`, counts use conservative UTF-8 byte estimates including JSON overhead. To count text tokens with a matching Qwen vocabulary, point this setting at a trusted, local `tokenizer.json` for your model. The pinned Hugging Face tokenizers dependency loads it without network downloads and disables saved truncation/padding. An invalid configured file fails startup. For Docker, bind-mount it read-only at a container path and set the variable to that path. The default Compose files do not mount a tokenizer. Vocabulary counts plus a serialization margin do not reproduce the provider's hidden chat template. The existing conservative billing reservation is retained, and provider-reported actual usage remains authoritative.
+
+### Optional Elasticsearch result reranking
+
+Optional reranking runs after database authorization and deduplication, before final selection. Set `RERANK_ENABLED=true`, `RERANK_MODEL=gte-rerank-v2`, and `RERANK_URL` to the full HTTPS DashScope endpoint ending in `/api/v1/services/rerank/text-rerank/text-rerank`. Set `RERANK_API_KEY` for that endpoint's region, or leave it empty to use `QWEN_API_KEY`. Alibaba lists gte-rerank-v2 in Beijing and qwen3-rerank in Singapore; the legacy gte-rerank model is retired. Choose a model your region supports. See the [native rerank API](https://www.alibabacloud.com/help/en/model-studio/text-rerank-api). The chat-compatible endpoint is not a rerank endpoint. Private `.env` files are never updated automatically.
+
+`RERANK_CANDIDATES` (20) bounds the RRF prefix sent for reranking and `RERANK_TIMEOUT_SECONDS` (10) bounds network operations. Only 400-character excerpts are sent. Conservative UTF-8 byte bounds limit each request to 30,000 estimated tokens, including the repeated query. Empty/singleton sets, mock mode, and oversized queries skip reranking. Unreturned candidates retain RRF order after the ranked results. A confirmed provider rejection falls back to RRF. Malformed ranking with valid usage is charged once and also falls back. Timeouts, ambiguous failures, or missing usage stop the request and retain the reservation for reconciliation, just like embeddings. No uncertain paid call is silently retried. Rerank usage shares user/site budgets and idempotent operation caching. Logs omit content, credentials and provider bodies.
 
 If only kNN fails, retrieval falls back to BM25. If Elasticsearch is unavailable, chat continues without retrieved memory. An uncertain embedding call retains its reservation and stops the request instead of silently retrying.
 
@@ -161,7 +212,11 @@ Authentication rate limits use the observed network peer. Shared proxies can the
 
 For an existing v0.1 database, back up first and verify its schema matches migration 0001 before stamping that baseline and upgrading. Never stamp an unknown schema. Fresh installations run `alembic upgrade head` directly.
 
+Migration `0003` replaces the owner-only indexes on messages, calls, operations and events with composite indexes for ordered history, usage and event cursors. Both Compose stacks and the local launcher run this migration automatically. For a manual deployment, back up the database, stop writers, and run `alembic upgrade head` in `api` during a maintenance window. Index creation may block writes on existing tables.
+
 ## Verification
+
+Run `python scripts/benchmark-algorithms.py` from the repository root with the API virtual environment active to compare local scan and indexed recall, or dense and sparse packing. It uses synthetic data, an in-memory database and ordered result checks. Timings exclude provider latency.
 
 ```bash
 cd api
@@ -188,7 +243,7 @@ See VERIFICATION.md for executed checks and unverified external dependencies. Th
 
 ### Concurrency, deadlines and cancellation
 
-`MAX_CONCURRENT_REQUESTS` (default 32) limits active HTTP requests per API process, including chat and sync streams until they close. Excess requests receive 503 with `Retry-After: 1` before authentication, database work or paid admission. `/v1/health` remains available. This is a process limit, not a shared cluster quota; multiply it by the number of API processes when planning capacity. Existing database-backed per-user paid-operation limits still apply.
+`MAX_CONCURRENT_REQUESTS` (default 32) limits active HTTP requests per API process, including chat and sync streams until they close. Background sync connections can use at most 24 of the default 32 slots. The API reserves a quarter of the limit, rounded down with a minimum of one slot, for other traffic. With a limit of one, live sync is disabled. Excess requests receive 503 with `Retry-After: 1` before authentication, database work or paid admission. The Web client backs off when a sync connection is refused. `/v1/health` remains available. Multiply the process limit by the number of API processes when planning capacity. Existing database-backed per-user paid-operation limits still apply.
 
 Qwen chat streaming uses asynchronous HTTP I/O. `STREAM_TIMEOUT_SECONDS` (default 120) bounds upstream stream generation; final database settlement is allowed to finish atomically. `PROVIDER_TIMEOUT_SECONDS` (default 45) configures chat network-operation timeouts. Prompt preparation is outside the stream deadline. Embeddings retain their existing 20-second network timeout. Synchronous database work is offloaded from the stream's event loop; non-streaming generation, retrieval and workers remain synchronous. Their running threads cannot be forcibly cancelled.
 
