@@ -1,6 +1,6 @@
 import time
 import uuid
-from sqlalchemy import String, Text, Integer, Float, ForeignKey, UniqueConstraint, CheckConstraint
+from sqlalchemy import String, Text, Integer, Float, ForeignKey, UniqueConstraint, CheckConstraint, Index
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -53,13 +53,14 @@ class Companion(Base):
 class Message(Base):
     __tablename__ = 'messages'
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
-    owner: Mapped[str] = mapped_column(ForeignKey('users.id'), index=True)
+    owner: Mapped[str] = mapped_column(ForeignKey('users.id'))
     companion: Mapped[str] = mapped_column(ForeignKey('companions.id'), index=True)
     role: Mapped[str] = mapped_column(String(20))
     content: Mapped[str] = mapped_column(Text)
     created: Mapped[float] = mapped_column(Float, default=time.time)
     expires: Mapped[float] = mapped_column(Float, default=lambda: time.time() + 259200)
     archived: Mapped[bool] = mapped_column(default=False, server_default='0')
+    __table_args__ = (Index('ix_messages_history', 'owner', 'companion', 'created', 'id'),)
 
 
 class Memory(Base):
@@ -77,7 +78,7 @@ class Memory(Base):
 class Call(Base):
     __tablename__ = 'calls'
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
-    owner: Mapped[str] = mapped_column(ForeignKey('users.id'), index=True)
+    owner: Mapped[str] = mapped_column(ForeignKey('users.id'))
     companion: Mapped[str] = mapped_column(String(36))
     key: Mapped[str] = mapped_column(String(80))
     fingerprint: Mapped[str] = mapped_column(String(64))
@@ -86,15 +87,16 @@ class Call(Base):
     actual: Mapped[int] = mapped_column(default=0)
     reply: Mapped[str] = mapped_column(Text, default='')
     created: Mapped[float] = mapped_column(Float, default=time.time)
-    __table_args__ = (UniqueConstraint('owner', 'key'),)
+    __table_args__ = (UniqueConstraint('owner', 'key'), Index('ix_calls_owner_created', 'owner', 'created'))
 
 
 class Event(Base):
     __tablename__ = 'events'
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    owner: Mapped[str] = mapped_column(String(36), index=True)
+    owner: Mapped[str] = mapped_column(String(36))
     kind: Mapped[str] = mapped_column(String(40))
     entity: Mapped[str] = mapped_column(String(36))
+    __table_args__ = (Index('ix_events_owner_id', 'owner', 'id'),)
 
 
 class Outbox(Base):
@@ -110,7 +112,7 @@ class Outbox(Base):
 class Operation(Base):
     __tablename__ = 'operations'
     id: Mapped[str] = mapped_column(String(80), primary_key=True)
-    owner: Mapped[str] = mapped_column(String(36), index=True)
+    owner: Mapped[str] = mapped_column(String(36))
     companion: Mapped[str] = mapped_column(String(36), index=True)
     purpose: Mapped[str] = mapped_column(String(40))
     status: Mapped[str] = mapped_column(String(20), default='pending')
@@ -118,6 +120,7 @@ class Operation(Base):
     actual: Mapped[int] = mapped_column(default=0)
     result: Mapped[str] = mapped_column(Text, default='')
     created: Mapped[float] = mapped_column(Float, default=time.time)
+    __table_args__ = (Index('ix_operations_owner_created', 'owner', 'created'),)
 
 
 class SiteBudget(Base):

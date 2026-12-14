@@ -90,8 +90,11 @@ def test_partial_stream_stays_uncertain(client, caplog):
 
 def test_search_outage_stream_warns_and_completes(client, monkeypatch):
     from app.search import Search
+    from app.models import Memory
     login(client)
     cid = companion(client)
+    with client.app.state.db.begin() as db:
+        db.add(Memory(owner=db.scalar(select(User.id)), companion=cid, source='expired', content='saved'))
     object.__setattr__(client.app.state.settings, 'es_url', 'http://search.invalid')
     def broken(*args):
         raise httpx.ConnectError('private endpoint')

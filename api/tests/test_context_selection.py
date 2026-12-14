@@ -95,6 +95,30 @@ def test_budgeted_selection_considers_candidates_beyond_top_n():
     assert select_memories(rows, settings, TokenCounter(), [{'role': 'user', 'content': 'x'*24000}]) == []
 
 
+def test_feasible_prefix_avoids_tokenizing_the_tail():
+    class CountingCounter(TokenCounter):
+        def count(self, text):
+            assert 'unused' not in text
+            return super().count(text)
+    rows = [SimpleNamespace(id=str(i), content='tea' if i < 3 else 'unused') for i in range(500)]
+    assert select_memories(rows, replace(Settings(), memory_limit=3), CountingCounter(), []) == rows[:3]
+
+
+def test_pruning_ranked_candidates_matches_full_selection():
+    rng = random.Random(335)
+    counter = TokenCounter()
+    for _ in range(50):
+        budget, limit = rng.randint(10, 480), rng.randint(1, 8)
+        rows = [SimpleNamespace(id=str(i), content=rng.choice(['é', '茶', 'x', '"']) * rng.randint(1, 100))
+                for i in range(40)]
+        settings = replace(Settings(), memory_token_budget=budget, memory_limit=limit)
+        items = [ContextItem(row.id, row.content, counter.count(json.dumps(
+            json.dumps(row.content, ensure_ascii=False), ensure_ascii=False)) + 2, 1 / (i + 1))
+            for i, row in enumerate(rows)]
+        expected = select_knapsack(items, budget, limit)
+        assert [row.id for row in select_memories(rows, settings, counter, [])] == [i.key for i in expected]
+
+
 @pytest.mark.parametrize('method', ['dp', 'greedy'])
 @pytest.mark.parametrize('stream', [False, True])
 def test_chat_prompt_uses_only_selected_authorized_memories(client, monkeypatch, method, stream):
@@ -133,6 +157,8 @@ def test_chat_prompt_uses_only_selected_authorized_memories(client, monkeypatch,
 
 def test_zero_memory_budget_skips_retrieval_and_paid_preparation(client, monkeypatch):
     login(client); cid = companion(client)
+    with client.app.state.db.begin() as db:
+        db.add(Memory(owner=db.scalar(select(User.id)), companion=cid, source='expired', content='saved'))
     object.__setattr__(client.app.state.settings, 'es_url', 'http://search.invalid')
     object.__setattr__(client.app.state.settings, 'memory_token_budget', 0)
     calls = []

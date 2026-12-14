@@ -191,11 +191,17 @@ def test_chat_authorizes_before_rerank_and_fast_mode_skips_it(client, monkeypatc
                     for i, content in enumerate(['lavender', 'apples'])])
         db.add(Memory(id='deleted', owner=owner, companion=cid, source='deleted-source', content='SECRET', deleted=True))
         db.add(Memory(id='foreign', owner='other', companion=cid, source='foreign-source', content='SECRET'))
-    monkeypatch.setattr(Search, 'retrieve', lambda *args: ['deleted', 'foreign', 'valid-0', 'valid-1'])
-    seen, prompts = [], []
+    seen, prompts, connections = [], [], []
+    def search(*args):
+        connections.append(app.state.db.kw['bind'].pool.checkedout())
+        return ['deleted', 'foreign', 'valid-0', 'valid-1']
+    monkeypatch.setattr(Search, 'retrieve', search)
     class RealProvider:
-        def embed_with_usage(self, query): return [1., 0.], 2
+        def embed_with_usage(self, query):
+            connections.append(app.state.db.kw['bind'].pool.checkedout())
+            return [1., 0.], 2
         def rerank_with_usage(self, query, docs):
+            connections.append(app.state.db.kw['bind'].pool.checkedout())
             seen.append(docs)
             return {'results': [{'index': 1, 'relevance_score': .9}]}, 3
         def complete(self, messages):
@@ -213,5 +219,34 @@ def test_chat_authorizes_before_rerank_and_fast_mode_skips_it(client, monkeypatc
         assert second.post(f'/v1/companions/{cid}/messages', json={**body,
             'request_id': 'rerank-fast-001', 'mode': 'fast'}).status_code == 200
     assert seen == [['lavender', 'apples']]
+    assert connections == [0, 0, 0]
     assert 'apples' in prompts[0][0]['content'] and 'lavender' not in prompts[0][0]['content']
     assert 'SECRET' not in str(prompts)
+
+
+def test_deletion_before_rerank_admission_stops_provider_and_releases_budget(client, monkeypatch):
+    from app import retrieval
+    login(client)
+    cid = companion(client)
+    with client.app.state.db.begin() as db:
+        owner = db.scalar(select(User.id))
+        db.add_all(Memory(id=key, owner=owner, companion=cid, source=key, content=key)
+                   for key in ('one', 'two'))
+    monkeypatch.setattr(Search, 'retrieve', lambda *args: ['one', 'two'])
+    metered = retrieval.metered
+
+    def delete_before_reserving(*args, **kwargs):
+        assert client.delete('/v1/memories/one').is_success
+        return metered(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval, 'metered', delete_before_reserving)
+    settings = replace(client.app.state.settings, provider='qwen', rerank_enabled=True, embedding_model='',
+                       qwen_url='https://qwen.invalid/v1', qwen_key='test-key',
+                       rerank_url=ENDPOINT, es_url='http://search.invalid')
+    app = create_app(settings)
+    app.state.provider = SimpleNamespace(rerank_with_usage=lambda *_: pytest.fail('Deleted data sent to reranker'))
+    with TestClient(app, headers=dict(client.headers), cookies=client.cookies) as second:
+        response = second.post(f'/v1/companions/{cid}/messages', json={'content':'tea', 'request_id':'race-0001'})
+        assert response.status_code == 409 and 'Memory changed' in response.text
+        assert second.get('/v1/me').json()['reserved'] == 0
+        assert second.get('/v1/usage').json() == []

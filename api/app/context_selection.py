@@ -1,7 +1,9 @@
 """Bounded context packing. Provider-reported usage remains billing authority."""
 import json
 import math
+from bisect import insort
 from dataclasses import dataclass
+from heapq import merge
 
 
 class TokenCounter:
@@ -55,40 +57,70 @@ def select_greedy(items: list[ContextItem], budget: int, max_items: int) -> list
     return [items[i] for i in sorted(selected)]
 
 
-def select_knapsack(items: list[ContextItem], budget: int, max_items: int) -> list[ContextItem]:
-    """Exact 0/1 packing with both token and item-count constraints.
+def _extend(frontier, item, index, budget):
+    for cost, (negative_score, chosen) in frontier:
+        if cost + item.tokens > budget:
+            break
+        yield cost + item.tokens, (negative_score - item.utility, chosen + (index,))
 
-    Descending capacity/count updates prevent candidate reuse. Immutable index
-    tuples keep reconstruction valid after later states are overwritten.
-    """
+
+def select_knapsack(items: list[ContextItem], budget: int, max_items: int) -> list[ContextItem]:
+    """Exact 0/1 knapsack, storing only capacities where the best choice changes."""
     _validate(items, budget, max_items)
     if not budget or not max_items:
         return []
-    max_items = min(max_items, len(items))
-    # O(candidates * max_items * budget) time, O(max_items * budget) states.
-    states = [[(0.0, ()) for _ in range(budget + 1)] for _ in range(max_items + 1)]
+    # Each frontier is sorted by cost, then (-utility, original indices).
+    # At equal cost the best candidate comes first, including rank tie-breaks.
+    frontiers = [[(0, (0.0, ()))]]
     for index, item in enumerate(items):
         if item.tokens > budget or item.utility <= 0:
             continue
-        for count in range(max_items, 0, -1):
-            for capacity in range(budget, item.tokens - 1, -1):
-                score, chosen = states[count - 1][capacity - item.tokens]
-                candidate = (score + item.utility, chosen + (index,))
-                current = states[count][capacity]
-                if candidate[0] > current[0] or (candidate[0] == current[0] and candidate[1] < current[1]):
-                    states[count][capacity] = candidate
-    return [items[i] for i in states[max_items][budget][1]]
+        if len(frontiers) <= max_items:
+            frontiers.append(frontiers[-1])
+        # Descending counts ensure a candidate is used at most once. Any state
+        # already matched or beaten at a lower cost cannot help a later item.
+        for count in range(len(frontiers) - 1, 0, -1):
+            additions = _extend(frontiers[count - 1], item, index, budget)
+            improved = []
+            for state in merge(frontiers[count], additions):
+                if not improved or state[1] < improved[-1][1]:
+                    improved.append(state)
+            frontiers[count] = improved
+    _, (_, chosen) = frontiers[-1][-1]
+    return [items[i] for i in chosen]
 
 
 def select_memories(memories, settings, counter, base_prompt):
+    if not memories or not settings.memory_token_budget:
+        return []
     available = 24000 - settings.max_output - counter.messages(base_prompt)
     budget = max(0, min(settings.memory_token_budget, available))
-    items = [ContextItem(memory.id, memory.content[:400],
+    if not budget:
+        return []
+    exact = settings.context_selection == 'dp'
+    limit = settings.memory_limit
+    prefix = min(limit, len(memories))
+    separator_cost = counter.count(', ')
+    items = []
+    cheapest = []
+    for rank, memory in enumerate(memories):
+        excerpt = memory.content[:400]
         # Memories are JSON inside the system message, itself serialized as JSON.
-        max(1, counter.count(json.dumps(json.dumps(memory.content[:400], ensure_ascii=False),
-            ensure_ascii=False)) + counter.count(', ')),
-        1.0 / (rank + 1)) for rank, memory in enumerate(memories)]
-    selector = select_knapsack if settings.context_selection == 'dp' else select_greedy
-    selected = selector(items, budget, settings.memory_limit)
+        serialized = json.dumps(json.dumps(excerpt, ensure_ascii=False), ensure_ascii=False)
+        cost = max(1, counter.count(serialized) + separator_cost)
+        if exact:
+            # If K higher ranks cost no more, any set of at most K containing
+            # this item can improve by swapping in one of those unused ranks.
+            if len(cheapest) == limit and cost >= cheapest[-1]:
+                continue
+            insort(cheapest, cost)
+            if len(cheapest) > limit:
+                cheapest.pop()
+        items.append(ContextItem(memory.id, excerpt, cost, 1.0 / (rank + 1)))
+        # No later item can improve on a feasible prefix of the highest ranks.
+        if exact and rank + 1 == prefix and sum(cheapest) <= budget:
+            return memories[:prefix]
+    selector = select_knapsack if exact else select_greedy
+    selected = selector(items, budget, limit)
     keys = {item.key for item in selected}
     return [memory for memory in memories if memory.id in keys]

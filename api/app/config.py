@@ -4,7 +4,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parents[2] / '.env', override=False)
+# The local launcher supplies the full backend environment. Isolated checks
+# must not fill in missing values from a developer's private settings.
+if os.getenv('NEAR_SKIP_DOTENV') != '1':
+    load_dotenv(Path(__file__).resolve().parents[2] / '.env', override=False)
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,16 @@ class Settings:
     auth_secret: str = field(default=os.getenv('AUTH_SECRET', ''), repr=False)
     auto_schema: bool = os.getenv('AUTO_SCHEMA', 'true') == 'true'
     portrait_api_key: str = field(default='', repr=False)
+
+    @property
+    def memory_search(self) -> str:
+        if not self.memory_token_budget:
+            return 'disabled'
+        if self.es_url:
+            return 'hybrid' if self.provider == 'qwen' and self.embedding_model else 'keyword'
+        if self.environment == 'development' and self.database_url.startswith('sqlite'):
+            return 'local'
+        return 'disabled'
 
     def validate(self) -> None:
         import math

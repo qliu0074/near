@@ -226,6 +226,8 @@ def test_all_device_logout(client):
 
 def test_es_outage_is_no_memory_fallback(client, monkeypatch):
     login(client); cid = companion(client)
+    with client.app.state.db.begin() as db:
+        db.add(Memory(owner=db.scalar(select(User.id)), companion=cid, source='expired', content='saved'))
     captured = []
     attempted = []
     def unavailable(*args):
